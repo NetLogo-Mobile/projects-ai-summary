@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -10,7 +11,7 @@ import { all, initDatabase } from '../db/client';
 export const INSERT_BATCH_SIZE = 20;
 export const INSERT_MAX_BYTES = 90 * 1024;
 
-const DATA_COLUMNS = [
+export const DATA_COLUMNS = [
   'id',
   'name',
   'contentLength',
@@ -28,7 +29,7 @@ const DATA_COLUMNS = [
   'source',
 ] as const;
 
-const FTS_COLUMNS = [
+export const FTS_COLUMNS = [
   'id',
   'name',
   'keyWords',
@@ -126,8 +127,8 @@ export function buildStatements(
   return statements;
 }
 
-function dataInsertStatements(rows: RawRecord[]): string[] {
-  const header = `INSERT INTO data (${DATA_COLUMNS.join(', ')}) VALUES`;
+export function dataInsertStatements(rows: RawRecord[]): string[] {
+  const header = `INSERT OR REPLACE INTO data (${DATA_COLUMNS.join(', ')}) VALUES`;
   return buildStatements(
     header,
     rows,
@@ -135,16 +136,20 @@ function dataInsertStatements(rows: RawRecord[]): string[] {
   );
 }
 
-function ftsInsertStatements(rows: RawRecord[]): string[] {
+function ftsValues(row: RawRecord): string[] {
+  return FTS_COLUMNS.map(column => column === 'id' ? row.id : toFtsText(row[column]));
+}
+
+export function ftsInsertStatements(rows: RawRecord[]): string[] {
   const header = `INSERT INTO data_fts (${FTS_COLUMNS.join(', ')}) VALUES`;
   return buildStatements(
     header,
     rows,
-    row => `(${FTS_COLUMNS.map((column) => sqlValue(column === 'id' ? row.id : toFtsText(row[column]))).join(', ')})`,
+    row => `(${ftsValues(row).map(sqlValue).join(', ')})`,
   );
 }
 
-function sqlValue(value: unknown): string {
+export function sqlValue(value: unknown): string {
   if (value === null || value === undefined) return 'NULL';
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'NULL';
   const text = String(value)
@@ -153,14 +158,70 @@ function sqlValue(value: unknown): string {
   return `'${text}'`;
 }
 
-async function main(): Promise<void> {
+export type Manifest = { data: Map<string, string>; fts: Map<string, string> };
+
+export function digest(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+// Include the actual FTS documents, not just the source fields or row count.
+export function revision({ data, fts }: Manifest): string {
+  return digest([[...data].sort(), [...fts].sort()]);
+}
+
+export const PAGE_SIZE = 200; // Same as SEO_CONSTANTS.WORKS_PAGE_SIZE; size is part of the metadata key.
+export function snapshot(rows: RawRecord[]) {
+  if (!rows.length) throw new Error('Refusing to publish an empty snapshot');
+  const manifest: Manifest = { data: new Map(), fts: new Map() };
+  const pages = new Map<string, string>();
+  for (const row of rows) {
+    if (!row.id || manifest.data.has(row.id)) throw new Error('Invalid or duplicate data.id');
+    // Legacy snapshots declared editorName with numeric affinity. D1 stores TEXT.
+    if (row.editorName != null) row.editorName = String(row.editorName);
+    const values = DATA_COLUMNS.map(column => row[column]);
+    if (values.some(v => v === undefined || (typeof v === 'string' && v.includes('\0')))) {
+      throw new Error(`Invalid field in data.id=${row.id}`);
+    }
+    manifest.data.set(row.id, digest(values));
+    manifest.fts.set(row.id, digest(ftsValues(row)));
+  }
+  // The input is already sorted by SQLite (including NULL years and BINARY id order).
+  for (let i = 0; i < rows.length; i += PAGE_SIZE) {
+    pages.set(`worksPage:${PAGE_SIZE}:${i / PAGE_SIZE + 1}`, JSON.stringify(rows.slice(i, i + PAGE_SIZE).map(row => row.id)));
+  }
+  return { rows, manifest, pages, revision: revision(manifest) };
+}
+
+export type Snapshot = ReturnType<typeof snapshot>;
+export async function loadSnapshot(): Promise<Snapshot> {
   await initDatabase();
+  const rows = await all<RawRecord>('SELECT * FROM data ORDER BY year DESC, id ASC');
+  if (rows.some(row => !/^[0-9a-f]{24}$/.test(row.id))) throw new Error('Invalid or noncanonical snapshot ID; review before publishing');
+  return snapshot(rows);
+}
 
-  const rows = await all<RawRecord>(
-    'SELECT * FROM data ORDER BY year DESC, readability ASC, id ASC',
-  );
-  const generatedAt = new Date().toISOString();
+export function publishMetadata(target: Snapshot, previous: Map<string, string>, generatedAt: string): string[] {
+  const statements: string[] = [];
+  for (const key of previous.keys()) {
+    if (key.startsWith('worksPage:') && !target.pages.has(key)) {
+      statements.push(`DELETE FROM meta WHERE key = ${sqlValue(key)};`);
+    }
+  }
+  const entries = new Map(target.pages);
+  entries.set('rowCount', String(target.rows.length));
+  entries.set('generatedAt', generatedAt);
+  entries.set('contentRevision', target.revision);
+  for (const [key, value] of entries) {
+    if (previous.get(key) !== value) {
+      statements.push(`INSERT OR REPLACE INTO meta (key, value) VALUES (${sqlValue(key)}, ${sqlValue(value)});`);
+    }
+  }
+  if (statements.length || previous.has('syncPending')) statements.push("DELETE FROM meta WHERE key = 'syncPending';");
+  return statements;
+}
 
+export function fullStatements(target: Snapshot): string[] {
+  const { rows } = target;
   const statements: string[] = [
     `CREATE TABLE IF NOT EXISTS data (
   id TEXT PRIMARY KEY,
@@ -180,10 +241,9 @@ async function main(): Promise<void> {
   source TEXT
 );`,
     'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);',
+    `INSERT OR REPLACE INTO meta (key, value) VALUES ('syncPending', ${sqlValue(target.revision)});`,
     'DROP TABLE IF EXISTS data_fts;',
-    'DELETE FROM meta;',
-    `INSERT INTO meta (key, value) VALUES ('generatedAt', ${sqlValue(generatedAt)});`,
-    `INSERT INTO meta (key, value) VALUES ('rowCount', ${sqlValue(String(rows.length))});`,
+    "DELETE FROM meta WHERE key GLOB 'worksPage:*';",
     'DELETE FROM data;',
   ];
 
@@ -205,13 +265,25 @@ async function main(): Promise<void> {
 );`,
   );
 
-  statements.push(...ftsInsertStatements(rows));
+  statements.push(...ftsInsertStatements(rows), ...publishMetadata(target, new Map(), new Date().toISOString()));
+  return statements;
+}
 
+export function writeStatements(statements: string[]): string {
+  if (statements.some(sql => Buffer.byteLength(sql) > INSERT_MAX_BYTES)) {
+    throw new Error('SQL statement exceeds the D1 safety margin; no file written');
+  }
   const outputPath = path.resolve(config.d1ExportFile);
+  if (outputPath === path.resolve(config.databasePath)) throw new Error('SQL output must not overwrite the snapshot');
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, `${statements.join('\n\n')}\n`, 'utf8');
+  return outputPath;
+}
 
-  console.log(`[D1] exported ${rows.length} record(s) to ${outputPath}`);
+async function main(): Promise<void> {
+  const target = await loadSnapshot();
+  const outputPath = writeStatements(fullStatements(target));
+  console.log(`[D1] exported ${target.rows.length} record(s) to ${outputPath}`);
 }
 
 const isExportCli = /exportD1Sql\.(ts|js)$/.test(String(process.argv[1] || '').replace(/\\/g, '/'));

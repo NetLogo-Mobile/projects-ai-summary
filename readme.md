@@ -1,6 +1,6 @@
 # Physics Lab Search
 
-物理实验室作品搜索服务。线上仅保留 Cloudflare Worker、静态搜索页面和 D1 数据库；仓库保留作品收录程序，自动调度当前关闭。
+物理实验室作品搜索服务。主站使用 Cloudflare Worker、静态搜索页面和 D1 数据库，GitHub Actions 负责采集和增量同步。
 
 ## 架构
 
@@ -17,10 +17,10 @@
 
 工作流使用 GitHub Environment `pl-search`。
 
-- `导入数据到Cloudflare D1`：手动将现有 `data.db` 导入 D1并部署 Worker
-- `收录作品到 Cloudflare D1`：手动收录新作品、更新 `data.db`、覆盖 D1并部署 Worker
+- `收录作品并增量同步 D1`：唯一常规任务，每 8 小时或手动。用实际远端内容核对差异后先保存 Git 快照，再更新 D1；无变化不导入，不部署 Worker。
+- `D1 手动核验与维护`：只允许手动触发。默认 `audit` 只读，`adopt` 接管相同内容，`repair` 小差分修复，`full` 显式全量维护，`deploy-worker` 仅部署代码。
 
-两个工作流都仅支持 `workflow_dispatch`。自动收录的实现已保留，定时触发当前关闭。
+**首次切换必须先核验，不要直接全量导入。** 见 [首次接管、配额、安全重试、分页及 WAF 上线步骤](cloudflare/README.md#数据同步)。GitHub Actions 固定使用 main 的 `data.db`；下方 DB_PATH 和 D1_EXPORT_FILE 供本地命令使用。
 
 ## 环境配置
 

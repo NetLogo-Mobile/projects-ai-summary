@@ -1,4 +1,4 @@
-﻿import {
+import {
   SEO_CONSTANTS,
   buildRobotsTxt,
   buildSitemapIndexXml,
@@ -258,34 +258,19 @@ async function queryAll(env, sql, binds = []) {
   return result?.results ?? [];
 }
 
-let cachedGeneratedAt;
-let cachedRowCount;
+// Scheduled data updates no longer redeploy the Worker. Don't retain stale metadata
+// for the entire lifetime of an isolate; cached HTML has its own bounded TTL.
 async function getGeneratedAt(env) {
-  if (cachedGeneratedAt !== undefined) return cachedGeneratedAt;
-  try {
-    const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'generatedAt'").first();
-    cachedGeneratedAt = row?.value ?? null;
-  } catch {
-    cachedGeneratedAt = null;
-  }
-  return cachedGeneratedAt;
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'generatedAt'").first();
+  return row?.value ?? null;
 }
 
 async function getRowCount(env) {
-  if (cachedRowCount !== undefined) return cachedRowCount;
-  try {
-    const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'rowCount'").first();
-    const parsed = Number(row?.value);
-    if (Number.isFinite(parsed)) {
-      cachedRowCount = parsed;
-      return cachedRowCount;
-    }
-  } catch {
-    // fall through to COUNT(*)
-  }
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'rowCount'").first();
+  const count = Number(row?.value);
+  if (Number.isSafeInteger(count) && count >= 0) return count;
   const countRow = await env.DB.prepare("SELECT COUNT(*) AS total FROM data").first();
-  cachedRowCount = Number(countRow?.total ?? 0);
-  return cachedRowCount;
+  return Number(countRow?.total ?? 0);
 }
 
 /* ============ 埋点 / 错误日志（D1 持久化） ============ */
@@ -430,6 +415,76 @@ function handlePublicSeoFiles(env, url) {
   return null;
 }
 
+// Only public, canonical GET pages use this cache. No client headers (in particular
+// cookies, Range or validators) are forwarded to either the cache or the HTML shell.
+async function cachedSeoGet(request, env, url, ctx) {
+  let keyPath;
+  if (url.pathname === "/works") {
+    const page = parseWorksPage(url);
+    if (url.searchParams.has("page") && page === 1) return Response.redirect(`${siteOrigin(env, url)}/works`, 301);
+    keyPath = `/works/${page}`;
+  } else if (parseTopicQuery(url.pathname)) {
+    keyPath = url.pathname;
+  }
+  const cache = globalThis.caches?.default;
+  if (!keyPath || !cache) return handleSeoGet(request, env, url);
+  const key = new Request(`${url.origin}/__pl-seo-v1${keyPath}`);
+  try {
+    const hit = await cache.match(key);
+    if (hit) {
+      const response = new Response(hit.body, hit);
+      response.headers.set("x-pl-cache", "HIT");
+      return response;
+    }
+  } catch (error) {
+    console.warn("[seo] cache read failed", error.message);
+  }
+  const response = await handleSeoGet(request, env, url);
+  if (response?.status === 200 && !response.headers.has("set-cookie")) {
+    response.headers.set("cache-control", "public, max-age=60, s-maxage=600");
+    response.headers.set("x-pl-cache", "MISS");
+    ctx.waitUntil(cache.put(key, response.clone()).catch(error => console.warn("[seo] cache write failed", error.message)));
+  }
+  return response;
+}
+
+export const WORKS_PAGE_SQL = `SELECT d.id, d.name, d.userName, d.year, d.source, d.summary
+  FROM json_each(?) p CROSS JOIN data d ON d.id = p.value
+  WHERE (SELECT value FROM meta WHERE key = 'contentRevision') = ?
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'syncPending') ORDER BY p.key`;
+
+function unavailable() {
+  return new Response("Temporarily unavailable", { status: 503, headers: { "cache-control": "no-store", "retry-after": "60" } });
+}
+
+async function worksIndex(env, origin, page) {
+  const size = SEO_CONSTANTS.WORKS_PAGE_SIZE;
+  const key = `worksPage:${size}:${page}`;
+  const entries = await queryAll(env,
+    "SELECT key, value FROM meta WHERE key IN ('rowCount','generatedAt','contentRevision','syncPending',?)", [key]);
+  const meta = new Map(entries.map(row => [row.key, row.value]));
+  const total = Number(meta.get("rowCount"));
+  if (meta.has("syncPending") || !Number.isSafeInteger(total) || total < 0) return unavailable();
+  if (page > Math.max(1, Math.ceil(total / size))) return htmlResponse(renderNotFoundPage(origin), 404);
+  const offset = (page - 1) * size;
+  let records;
+  if (meta.has("contentRevision")) {
+    // Use exactly one precomputed page in SQLite order. A broken mirror must not
+    // turn a cache miss into an unbounded deep OFFSET on the migrated database.
+    let ids;
+    try { ids = JSON.parse(meta.get(key)); } catch { return unavailable(); }
+    if (!Array.isArray(ids) || ids.length !== Math.min(size, total - offset) || new Set(ids).size !== ids.length) return unavailable();
+    records = await queryAll(env, WORKS_PAGE_SQL, [meta.get(key), meta.get("contentRevision")]);
+    if (records.length !== ids.length) return unavailable();
+  } else {
+    // Legacy database only, until manual baseline adoption. Page bounds already checked.
+    records = await queryAll(env,
+      "SELECT id, name, userName, year, source, summary FROM data ORDER BY year DESC, id ASC LIMIT ? OFFSET ?", [size, offset]);
+  }
+  const lastmod = meta.get("generatedAt") || new Date().toISOString();
+  return htmlResponse(renderWorksIndex({ origin, page, total, records, lastmod }));
+}
+
 async function handleSeoGet(request, env, url) {
   const origin = siteOrigin(env, url);
   const pathname = url.pathname.replace(/\/+$/, "") || "/";
@@ -488,19 +543,7 @@ async function handleSeoGet(request, env, url) {
   }
 
   if (pathname === "/works") {
-    const page = parseWorksPage(url);
-    if (url.searchParams.has("page") && page <= 1) {
-      return Response.redirect(`${origin}/works`, 301);
-    }
-    const total = await getRowCount(env);
-    const offset = (page - 1) * SEO_CONSTANTS.WORKS_PAGE_SIZE;
-    const records = await queryAll(
-      env,
-      "SELECT id, name, userName, year, source, summary FROM data ORDER BY year DESC, id ASC LIMIT ? OFFSET ?",
-      [SEO_CONSTANTS.WORKS_PAGE_SIZE, offset],
-    );
-    const lastmod = (await getGeneratedAt(env)) || new Date().toISOString();
-    return htmlResponse(renderWorksIndex({ origin, page, total, records, lastmod }));
+    return worksIndex(env, origin, parseWorksPage(url));
   }
 
   const workId = parseWorkId(url.pathname) || parseWorkId(pathname);
@@ -514,10 +557,10 @@ async function handleSeoGet(request, env, url) {
   if (topicQuery) {
     const { sql, binds } = buildSearchQuery([topicQuery], { limit: SEO_CONSTANTS.TOPIC_PAGE_SIZE });
     const records = (await queryAll(env, sql, binds)).map(normalizeRecord);
-    const lastmod = (await getGeneratedAt(env)) || new Date().toISOString();
     if (env.ASSETS) {
       const assetUrl = new URL("/", request.url);
-      const assetResponse = await env.ASSETS.fetch(new Request(assetUrl, request));
+      const assetResponse = await env.ASSETS.fetch(new Request(assetUrl));
+      if (assetResponse.status !== 200 || !assetResponse.headers.get("content-type")?.includes("text/html")) return unavailable();
       const html = await assetResponse.text();
       const meta = topicPageMeta(topicQuery, records);
       const withSeo = applyDocumentSeo(html, {
@@ -534,6 +577,7 @@ async function handleSeoGet(request, env, url) {
           : `${withSeo}${crawlable}`;
       return htmlResponse(body, 200, { "cache-control": "public, max-age=600" });
     }
+    const lastmod = (await getGeneratedAt(env)) || new Date().toISOString();
     return htmlResponse(renderTopicPage({ origin, query: topicQuery, records, lastmod }));
   }
 
@@ -591,7 +635,7 @@ export default {
     }
 
     try {
-      const seoResponse = await handleSeoGet(request, env, url);
+      const seoResponse = await cachedSeoGet(request, env, url, ctx);
       if (seoResponse) return seoResponse;
 
       if (url.pathname === "/api/seo/submit") {

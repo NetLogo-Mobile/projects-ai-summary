@@ -217,8 +217,10 @@ export function buildWorkSitemapUrls(origin, ids) {
 }
 
 export function parseWorksPage(url) {
-  const page = Math.max(1, Number(url.searchParams.get("page") || 1) || 1);
-  return page;
+  const raw = url.searchParams.get("page");
+  if (!raw || !/^\d+$/.test(raw)) return 1;
+  const page = Number(raw);
+  return Number.isSafeInteger(page) && page > 0 ? page : 1;
 }
 
 export function buildIndexNowPayload(origin, key, urls) {
